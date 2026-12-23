@@ -213,6 +213,50 @@ Note: `npm test` still fails on Windows Node `v24.11.1` (`node --test test/` dir
 - **After fix:** `ℹ tests 20 | pass 20 | fail 0` (`980.6875ms`).
 - **Migration check (`npm run migrate` against a temporary copy of `data/lead-desk.db`):** `Applied: 004_backfill_notes_content.sql, 005_indexes.sql`; `schema_migrations` lists `001`–`005`.
 
+## Bug #6: Duplicate leads and duplicate thank-you emails on retries
+
+### Reported symptom
+"Some people get our thank-you message twice, and their lead shows up twice in the list."
+
+### How I found it
+I inspected `POST /api/leads` (`server/app.js:32-50`), `server/lib/mailer.js`, the `leads` schema (`server/migrations/001_init.sql:9-20`), `data/lead-desk.db` (`400` leads, `0` non-null `submission_id` values), and `web/src/EnquiryForm.jsx`. I then wrote sequential and concurrent (`Promise.all`) retry tests in `test/enquiries-idempotency.test.js`.
+
+### Root cause
+Three reinforcing gaps allowed duplicate submissions:
+1. **No uniqueness constraint or deduplication on `submission_id`:** `EnquiryForm.jsx:8` already generates a UUID per attempt and sends it as `submission_id`, and `leads` already stores the column (`001_init.sql:18`), but there was no `UNIQUE` index and `POST /api/leads` never checked for an existing row.
+2. **Thank-you email sent *before* the insert (`server/app.js:39-47`):** `await mailer.send(...)` ran prior to `INSERT INTO leads`. Under concurrent retries (during the async mail delay) or even with a unique constraint in place, both requests would send thank-you emails before either insert resolved.
+3. **No in-flight guard on the form (`web/src/EnquiryForm.jsx:13-24`, `:39`):** Clicking Send again on a slow mobile connection fired duplicate `POST /api/leads` requests with the same `submission_id`.
+
+### Fix
+1. Added **`server/migrations/006_unique_submission_id.sql`** (without editing `001`–`005`):
+   ```sql
+   CREATE UNIQUE INDEX IF NOT EXISTS idx_leads_submission_id
+     ON leads(submission_id)
+     WHERE submission_id IS NOT NULL;
+   ```
+   Using a partial unique index keeps omitted/`NULL` `submission_id` callers backwards compatible. *(Operational note: confirm no pre-existing duplicate non-null `submission_id` values exist in production before applying `006`.)*
+2. Updated **`POST /api/leads` (`server/app.js`)** to normalize optional `submission_id` (blank strings → `null`), execute **`INSERT ... ON CONFLICT(submission_id) WHERE submission_id IS NOT NULL DO NOTHING`** first, return `200 { id: existing.id, duplicate: true }` when `result.changes === 0`, and call `await mailer.send(...)` **only** when `result.changes === 1`.
+3. Added a `submitting` state guard and `disabled={submitting}` button state in **`web/src/EnquiryForm.jsx`** (preserving the existing behavior of keeping `submissionId` across failed requests and rotating it only after confirmed success).
+
+**Why frontend disabling alone is not enough:**
+Mobile network retries, browser reloads, concurrent Lambda instances, and direct API calls from embedded forms can still send the same request twice even when the button is disabled. Enforcing uniqueness atomically in SQLite and gating `mailer.send` strictly on `result.changes === 1` guarantees at-most-one lead and at-most-one thank-you email without holding a SQLite write lock across the async email call.
+
+*(Trade-off: if the email provider transiently fails after the lead row commits, a retry with the same `submission_id` treats the lead as already processed and will not resend automatically; an outbox/retry worker would be needed for at-least-once delivery if required later.)*
+
+### Verification
+Test file: `test/enquiries-idempotency.test.js`.
+
+Note: `npm test` still fails on Windows Node `v24.11.1` (`node --test test/` directory-arg error in untouched `package.json`), so tests were executed with `node --test`.
+
+- **Before fix (`5a42470`):** `ℹ tests 24 | pass 22 | fail 2`
+  - `sequential retries with the same submission_id create one lead and send one email` — failed (`201 !== 200`)
+  - `concurrent duplicate submissions with the same submission_id create one lead and send one email` — failed (`actual: [ 201, 201 ]`, `expected: [ 200, 201 ]`)
+- **After fix:**
+  - `node --test`: `ℹ tests 24 | pass 24 | fail 0` (`1398.28ms`).
+  - `npm run build` (Vite): succeeded in `1.43s`.
+  - `npm run migrate` on a temporary copy of `data/lead-desk.db`: `Applied: 004_backfill_notes_content.sql, 005_indexes.sql, 006_unique_submission_id.sql`; rerun: `Nothing to apply`.
+
+
 
 
 
