@@ -83,3 +83,45 @@ Two issues caused `notes.content` to be `NULL`:
     - `freshly seeded database populates note content` — failed (`actual: null`, `expected: 'Follow-up 1: called, waiting on a reply.'`)
   - **After fix:** `ℹ tests 13 | pass 13 | fail 0` (`815.7979ms`).
 
+## Bug #1: Missing late-night / early-morning IST leads in daily summary
+
+### Reported symptom
+"Leads that come in late at night are missing from the next morning's summary."
+
+### How I found it
+I inspected `server/lib/digest.js`, the `POST /api/internal/digest` handler in `server/app.js:109-111`, and stored `created_at` values in SQLite (`server/migrations/001_init.sql:19`, `server/seed.js:43`, and `data/lead-desk.db`), which all use UTC ISO-8601 strings ending in `Z` (e.g. `2026-12-23T11:33:44.664Z`). I then wrote deterministic boundary and multi-timezone tests in `test/digest.test.js` using a fixed clock at `2026-12-23T09:00:00+05:30` (`2026-12-23T03:30:00.000Z`).
+
+### Root cause
+**`server/lib/digest.js:7-9`:** `digestWindow()` computed the start of "yesterday" without an explicit timezone offset:
+```js
+const start = new Date(`${ymd}T00:00:00`);
+const end = new Date(`${ymd}T23:59:59.999+05:30`);
+```
+The comment assumed AWS Lambda in `ap-south-1` has an IST system clock, whereas Node parses an offset-less ISO string in the host OS's local timezone (Lambda containers default to UTC). For digest run time `2026-12-23T09:00:00+05:30` (`ymd = 2026-12-22`):
+- **Intended IST window:** `[2026-12-22T00:00:00+05:30, 2026-12-23T00:00:00+05:30)` = **`[2026-12-21T18:30:00.000Z, 2026-12-22T18:30:00.000Z)`**
+- **Actual window under `TZ=UTC`:** `[2026-12-22T00:00:00.000Z, 2026-12-22T18:29:59.999Z]`
+- **Dropped leads:** every lead from `2026-12-21T18:30:00.000Z` through `2026-12-21T23:59:59.999Z` (late night in UTC / `00:00:00`–`05:29:59.999 IST` on `2026-12-22`, a 5h30m gap).
+
+On a developer machine set to `Asia/Calcutta` (UTC+05:30), `new Date(\`${ymd}T00:00:00\`)` happened to match IST midnight, masking the bug locally.
+
+### Fix
+Updated **`server/lib/digest.js`** to:
+1. Explicitly parse `start` with `+05:30`: `new Date(\`${ymd}T00:00:00+05:30\`)`.
+2. Compute `end` as exact next IST midnight (`new Date(start.getTime() + DAY_MS)` — valid because IST has no DST).
+3. Query with a half-open interval (`created_at >= ? AND created_at < ?`) using UTC `.toISOString()` bounds matching the format stored in SQLite.
+
+No historical timestamps or database migrations were modified.
+
+### Verification
+Test file: `test/digest.test.js` (covers `23:59:59 IST` two days ago, `00:00 IST` yesterday, `00:01 IST` yesterday, `23:30 IST` yesterday, `23:59:59 IST` yesterday, `00:00 IST` today, subprocess checks under `TZ=UTC` / `TZ=Asia/Kolkata` / `TZ=America/New_York`, and the Dec 31 → Jan 1 year boundary).
+
+Note: `npm test` still fails on Windows Node `v24.11.1` (`node --test test/` directory-arg error in untouched `package.json`), so tests were executed with `node --test`.
+
+- **Before fix (`7fa256d`):**
+  - Default TZ (`Asia/Calcutta`): `ℹ tests 16 | pass 14 | fail 2` (`digestWindow` returned `start: '2026-12-22T00:00:00.000Z'`, `end: '2026-12-22T18:29:59.999Z'` under `TZ=UTC`).
+  - `TZ=UTC node --test test/digest.test.js`: `ℹ tests 3 | pass 0 | fail 3` — `POST /api/internal/digest` returned only `['Yesterday Late 23:30', 'Yesterday Late 23:59']`, dropping `'Yesterday Start'` and `'Yesterday Early IST'`.
+- **After fix:**
+  - Default TZ (`Asia/Calcutta`): `ℹ tests 16 | pass 16 | fail 0` (`866.752ms`).
+  - `TZ=UTC`: `ℹ tests 16 | pass 16 | fail 0` (`868.1955ms`).
+
+
