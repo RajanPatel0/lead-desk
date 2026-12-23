@@ -162,5 +162,57 @@ Note: `npm test` still fails on Windows Node `v24.11.1` (`node --test test/` dir
   - Default TZ (`Asia/Calcutta`): `ℹ tests 18 | pass 18 | fail 0` (`889.5556ms`).
   - `TZ=UTC node --test test/stats.test.js`: `ℹ tests 2 | pass 2 | fail 0` (`450.8596ms`).
 
+## Bug #3: Slow leads list due to N+1 queries and missing indexes
+
+### Reported symptom
+"The leads list takes several seconds to load now that we have a few hundred leads."
+
+### How I found it
+I inspected `GET /api/leads` in `server/app.js:60-73`, checked `sqlite_master` indexes in `data/lead-desk.db`, and ran `EXPLAIN QUERY PLAN` on each query. I then wrote a deterministic query-counting test in `test/leads-perf.test.js` (wrapping `db.prepare` in a `Proxy`) comparing 50 vs. 250 leads without relying on wall-clock sleeps.
+
+### Root cause
+**`server/app.js:60-73`:** Classic **N+1 query pattern** compounded by missing indexes:
+1. 1 query for `requireUser` (`SELECT * FROM users WHERE id = ?`)
+2. 1 query for `SELECT * FROM leads WHERE ... ORDER BY created_at DESC` (`SCAN leads` + `USE TEMP B-TREE FOR ORDER BY`)
+3. For **each** lead with `owner_id`: `SELECT name FROM users WHERE id = ?`
+4. For **each** lead: `SELECT COUNT(*) AS count FROM notes WHERE lead_id = ?` (`SCAN notes` — full table scan on every single lead because `notes(lead_id)` had no index)
+
+Measured query counts and estimated hosted-SQLite latency (~10 ms/query round trip per README):
+
+| Dataset | Before (queries) | Est. latency (before) | After (queries) | Est. latency (after) |
+|---|---|---|---|---|
+| 50 leads (34 owned) | 86 | ~0.86 s | 2 | ~20 ms |
+| 250 leads (167 owned) | 419 | ~4.19 s | 2 | ~20 ms |
+| 400 seeded leads (267 owned) | 669 | ~6.69 s | 2 | ~20 ms |
+
+### Fix
+1. Replaced the per-lead loop in **`server/app.js`** (`GET /api/leads`) with a single parameterized SQL query using `LEFT JOIN users` and a correlated scalar subquery for `notes_count`, preserving the exact response JSON shape (`owner_name`, `notes_count`, `created_at DESC` ordering) and server-side `leadScope(req.user)`.
+2. Added **`server/migrations/005_indexes.sql`** (without touching `001`–`004`):
+   ```sql
+   CREATE INDEX IF NOT EXISTS idx_notes_lead_id ON notes(lead_id);
+   CREATE INDEX IF NOT EXISTS idx_leads_created_at ON leads(created_at DESC);
+   ```
+
+**Why this query + indexes over `LEFT JOIN notes ... GROUP BY leads.id`:**
+Testing `EXPLAIN QUERY PLAN` empirically showed that `GROUP BY leads.id` still required `USE TEMP B-TREE FOR ORDER BY` even with `idx_leads_created_at`, whereas `LEFT JOIN users` + correlated scalar subquery uses both indexes cleanly:
+- **Before (per-lead queries):** `SCAN leads` + `USE TEMP B-TREE FOR ORDER BY`, plus `SCAN notes` repeated once per lead.
+- **After (`005_indexes.sql` + single query):**
+  - `SCAN leads USING INDEX idx_leads_created_at` (no temp B-tree sort)
+  - `SEARCH users USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN`
+  - `SEARCH notes USING COVERING INDEX idx_notes_lead_id (lead_id=?)` (no table scan, no automatic covering index)
+
+Because total SQL round trips are now fixed at **2** (1 auth + 1 list query), network latency stays **O(1)** as lead count grows.
+
+### Verification
+Test file: `test/leads-perf.test.js`.
+
+Note: `npm test` still fails on Windows Node `v24.11.1` (`node --test test/` directory-arg error in untouched `package.json`), so tests were executed with `node --test`.
+
+- **Before fix (`3935be4`):** `ℹ tests 20 | pass 19 | fail 1`
+  - `GET /api/leads uses a constant bounded query count independent of lead count` — failed: `expected constant <= 3 queries, got 86 for 50 leads and 419 for 250 leads`.
+- **After fix:** `ℹ tests 20 | pass 20 | fail 0` (`980.6875ms`).
+- **Migration check (`npm run migrate` against a temporary copy of `data/lead-desk.db`):** `Applied: 004_backfill_notes_content.sql, 005_indexes.sql`; `schema_migrations` lists `001`–`005`.
+
+
 
 
