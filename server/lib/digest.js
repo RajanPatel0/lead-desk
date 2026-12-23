@@ -2,12 +2,17 @@ const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const SALES_HEAD = 'sales-head@leaddesk.example';
 
-// The daily summary covers "yesterday" in India (IST) as a half-open [start, end) window.
-export function digestWindow(now = new Date()) {
-  const ymd = new Date(now.getTime() - DAY_MS + IST_OFFSET_MS).toISOString().slice(0, 10);
+// Half-open [start, end) window for the IST calendar day containing `now`.
+export function istDayWindow(now = new Date()) {
+  const ymd = new Date(now.getTime() + IST_OFFSET_MS).toISOString().slice(0, 10);
   const start = new Date(`${ymd}T00:00:00+05:30`);
   const end = new Date(start.getTime() + DAY_MS);
   return { ymd, start, end };
+}
+
+// The daily summary covers "yesterday" in India (IST) as a half-open [start, end) window.
+export function digestWindow(now = new Date()) {
+  return istDayWindow(new Date(now.getTime() - DAY_MS));
 }
 
 export async function runDigest(db, mailer, now = new Date()) {

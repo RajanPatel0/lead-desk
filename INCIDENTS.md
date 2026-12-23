@@ -124,4 +124,43 @@ Note: `npm test` still fails on Windows Node `v24.11.1` (`node --test test/` dir
   - Default TZ (`Asia/Calcutta`): `ℹ tests 16 | pass 16 | fail 0` (`866.752ms`).
   - `TZ=UTC`: `ℹ tests 16 | pass 16 | fail 0` (`868.1955ms`).
 
+## Bug #2: "Leads today" counter resets to zero on production
+
+### Reported symptom
+"The Leads today counter sometimes drops back to zero on the live site. It works fine on the developer's laptop."
+
+### How I found it
+I searched `server/` for module- and closure-level mutable state (`let`, `var`, `leadsToday`, `counterDay`, `toDateString`). The only hits were the in-memory counter in `server/app.js`. I then reproduced the multi-instance / cold-start reset in `test/stats.test.js` by creating leads through one `createApp({ db })` instance and querying `GET /api/stats` from a second instance sharing the same SQLite database.
+
+### Root cause
+**`server/app.js:12-14`, `:53-57`, `:62-64`:** `leadsToday` and `counterDay` were stored in process memory inside `createApp()`:
+```js
+let leadsToday = 0;
+let counterDay = clock().toDateString();
+```
+- **Why it worked locally:** On a developer laptop, a single long-running Node process handles every `POST /api/leads` and `GET /api/stats`, so the counter increments and persists in RAM until restart.
+- **Why it failed on AWS Lambda:** Lambda runs multiple concurrent instances and freezes/shuts down idle copies. Each instance has its own `leadsToday` starting at `0`, so hitting a different or newly started container returned `0` (or only the subset of leads handled by that container).
+- **Secondary boundary bugs:** `clock().toDateString()` used the host OS timezone rather than IST (`+05:30`), and `GET /api/stats` never checked for day rollover between writes.
+
+### Fix
+1. Extracted **`istDayWindow(now)`** in **`server/lib/digest.js`** (reusing the exact explicit `+05:30` half-open `[start, end)` calculation from Bug #1) and updated `digestWindow(now)` to call it for yesterday.
+2. Removed `leadsToday`, `counterDay`, and the dead increment/reset logic from **`server/app.js`**, and updated `GET /api/stats` to derive the count directly from SQLite:
+   ```sql
+   SELECT COUNT(*) AS count FROM leads WHERE created_at >= ? AND created_at < ?
+   ```
+   bound to `start.toISOString()` and `end.toISOString()` for `istDayWindow(clock())`.
+
+### Verification
+Test file: `test/stats.test.js` (isolated `:memory:` SQLite shared across multiple `createApp({ db })` instances).
+
+Note: `npm test` still fails on Windows Node `v24.11.1` (`node --test test/` directory-arg error in untouched `package.json`), so tests were executed with `node --test`.
+
+- **Before fix (`215ff72`):** `ℹ tests 18 | pass 16 | fail 2`
+  - `leads today count stays accurate across fresh app instances sharing the same DB` — failed (`0 !== 2`)
+  - `leads today count uses explicit IST [start, end) bounds and rolls over on GET` — failed (`0 !== 2`)
+- **After fix:**
+  - Default TZ (`Asia/Calcutta`): `ℹ tests 18 | pass 18 | fail 0` (`889.5556ms`).
+  - `TZ=UTC node --test test/stats.test.js`: `ℹ tests 2 | pass 2 | fail 0` (`450.8596ms`).
+
+
 
